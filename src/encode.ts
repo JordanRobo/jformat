@@ -1,13 +1,13 @@
 import { $ } from "bun";
 
 export interface FfmpegResult {
-    success: boolean;
-    stderr: string;
+	success: boolean;
+	stderr: string;
 }
 
 // Turns Bun's ShellOutput into the {success, stderr} shape pipeline.ts expects.
 export function toResult(output: $.ShellOutput): FfmpegResult {
-    return { success: output.exitCode === 0, stderr: output.stderr.toString() };
+	return { success: output.exitCode === 0, stderr: output.stderr.toString() };
 }
 
 /**
@@ -24,23 +24,25 @@ export function toResult(output: $.ShellOutput): FfmpegResult {
 
 /**
  * Runs one ffmpeg invocation built from a flattened pipeline plan
- * (spec.ts's `flattenPipelineArgs`). Global flags that apply regardless of
- * which categories need re-encoding — hwaccel, the input, fps handling,
- * container/metadata — live here since they're not any single step's
- * concern; per-stream -map/-c:v/-c:a/-metadata:s:* flags come entirely
- * from `planArgs`.
+ * (spec.ts's `flattenPipelineArgs`/`flattenGlobalArgs`). `globalArgs`
+ * (hwaccel/device setup) must land *before* `-i` — and now varies by video
+ * path (plain CUDA for an SDR re-encode, a Vulkan device for HDR
+ * tone-mapping, nothing at all for a stream copy — see spec.ts's
+ * planVideo), so it's no longer a single fixed set of flags here.
+ * Everything else — per-stream -map/-c:v/-c:a/-metadata:s:* flags — comes
+ * entirely from `planArgs`.
  */
 export async function runEncode(
-    input: string,
-    output: string,
-    planArgs: string[],
-    title: string,
+	input: string,
+	output: string,
+	globalArgs: string[],
+	planArgs: string[],
+	title: string,
+	comment: string,
 ): Promise<FfmpegResult> {
-    const comment = "AV1 encode - 1080p Full HD";
-
-    const result = await $`
+	const result = await $`
     ffmpeg -v error -stats -y \
-      -hwaccel cuda -hwaccel_output_format cuda \
+      ${globalArgs} \
       -i ${input} \
       -fps_mode passthrough \
       ${planArgs} \
@@ -51,7 +53,7 @@ export async function runEncode(
       ${output}
   `.quiet().nothrow();
 
-    return toResult(result);
+	return toResult(result);
 }
 
 /**
@@ -67,13 +69,13 @@ export async function runEncode(
  * image-based subtitles this way.
  */
 export async function runSubtitleExtraction(
-    input: string,
-    streamIndex: number,
-    outputSrtPath: string,
+	input: string,
+	streamIndex: number,
+	outputSrtPath: string,
 ): Promise<FfmpegResult> {
-    const mapArg = `0:${streamIndex}`;
+	const mapArg = `0:${streamIndex}`;
 
-    const result = await $`
+	const result = await $`
     ffmpeg -v error -y \
       -i ${input} \
       -map ${mapArg} \
@@ -81,5 +83,5 @@ export async function runSubtitleExtraction(
       ${outputSrtPath}
   `.quiet().nothrow();
 
-    return toResult(result);
+	return toResult(result);
 }

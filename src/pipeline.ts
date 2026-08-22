@@ -2,7 +2,7 @@ import { rename, unlink } from "node:fs/promises";
 import { basename } from "node:path";
 import type { WebhookPayload } from "./types";
 import { probeFile } from "./probe";
-import { buildFullProbe, buildPipeline, flattenPipelineArgs, computeTargetBitrateKbps } from "./spec";
+import { buildFullProbe, buildPipeline, flattenPipelineArgs, flattenGlobalArgs, computeTargetBitrateKbps } from "./spec";
 import { resolveSubtitleExtraction } from "./tracks";
 import { runEncode, runSubtitleExtraction } from "./encode";
 import { logger } from "./logger";
@@ -92,12 +92,14 @@ export async function processFile(payload: WebhookPayload): Promise<void> {
 
 	const plan = buildPipeline(fullProbe, targetBitrateKbps);
 	const planArgs = flattenPipelineArgs(plan);
+	const globalArgs = flattenGlobalArgs(plan);
 
 	const finalPath = computeOutputPath(payload.path);
 	const tempPath = `${finalPath}.tmp`;
 	const title = deriveTitleFromPath(payload.path);
+	const comment = fullProbe.video.sdr ? "AV1 encode - 1080p Full HD" : "AV1 encode - 1080p Full HD (HDR→SDR tone-mapped)";
 
-	const result = await runEncode(payload.path, tempPath, planArgs, title);
+	const result = await runEncode(payload.path, tempPath, globalArgs, planArgs, title, comment);
 
 	if (!result.success) {
 		logger.error("ffmpeg failed, leaving source untouched", { path: payload.path, stderr: result.stderr });

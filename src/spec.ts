@@ -41,6 +41,11 @@ export type PipelineStep = {
     kind: "video" | "audio-en" | "audio-ja" | "container";
     description: string;
     args: () => string[];
+    // Pre-`-i` flags (hwaccel/device setup) — only the video step ever sets
+    // this. SDR re-encode, HDR re-encode, and a plain stream copy each need
+    // a genuinely different hwaccel setup (see planVideo), so this can't be
+    // a single fixed set of global flags in encode.ts anymore.
+    globalArgs?: () => string[];
 };
 
 // ===============================================
@@ -51,34 +56,69 @@ const VIDEO_ENCODE_BASE_ARGS = [
     "-c:v", "av1_nvenc", "-level", "4", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "22",
 ];
 
+const RATE_CONTROL_TAIL_ARGS = ["-rc-lookahead", "120", "-spatial-aq", "1", "-temporal-aq", "1", "-multipass", "fullres"];
+
+// No GPU decode/filter work happens on a pure stream copy, so no hwaccel
+// setup is needed at all.
+const COPY_GLOBAL_ARGS: string[] = [];
+
+// SDR re-encode: plain CUDA hwaccel, matches cmds.js's fullEncodeSDRSurround/Stereo.
+const SDR_REENCODE_GLOBAL_ARGS = ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"];
+
+// HDR re-encode: needs a Vulkan device for libplacebo's tonemapping filter —
+// `-hwaccel_output_format cuda` is dropped here and `-strict unofficial` is
+// added instead. Validated against cmds.js's fullEncodeHDRSurround/Stereo,
+// which are commands Jordan has run successfully on real HDR content.
+const HDR_REENCODE_GLOBAL_ARGS = [
+    "-init_hw_device", "vulkan=vk,disable_multiplane=1",
+    "-filter_hw_device", "vk",
+    "-hwaccel", "cuda",
+    "-strict", "unofficial",
+];
+
+const HDR_COLOR_TAG_ARGS = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"];
+
 /**
- * Builds the -map/-vf/-c:v args for an actual AV1 re-encode.
- *
- * SDR path (toneMap: false): scale_cuda with `format` omitted, so it
- * passes through the source's native CUDA pixel format (nv12/p010le)
- * rather than forcing one — this is the fix from the earlier jformat
- * debugging session that avoids ffmpeg inserting `auto_scale` and
- * breaking the CPU<->CUDA surface bridging.
- *
- * HDR path (toneMap: true): tonemap_cuda is a STARTING POINT, not yet
- * validated against real HDR content. Confirm the tonemap curve/desat
- * values with iterative ffmpeg CLI testing against a real HDR source
- * before trusting this — same process used to nail down the SDR path
- * and the `-level 4` fix.
+ * SDR re-encode: scale_cuda with `format` omitted, so it passes through the
+ * source's native CUDA pixel format (nv12/p010le) rather than forcing one —
+ * this is the fix from the earlier jformat debugging session that avoids
+ * ffmpeg inserting `auto_scale` and breaking the CPU<->CUDA surface bridging.
+ * Matches cmds.js's fullEncodeSDRSurround/Stereo exactly.
  */
-function buildVideoReencodeArgs(targetBitrateKbps: number, toneMap: boolean): string[] {
+function buildSdrReencodeArgs(targetBitrateKbps: number): string[] {
     const maxrateKbps = targetBitrateKbps + 1000;
-    const filter = toneMap
-        ? "scale_cuda=w=min(iw\\,1920):h=-2:force_original_aspect_ratio=decrease,tonemap_cuda=tonemap=hable:desat=0"
-        : "scale_cuda=w=min(iw\\,1920):h=-2:force_original_aspect_ratio=decrease";
+    return [
+        "-map", "0:v:0",
+        "-vf", "scale_cuda=w=min(iw\\,1920):h=-2:force_original_aspect_ratio=decrease",
+        ...VIDEO_ENCODE_BASE_ARGS,
+        "-b:v", `${targetBitrateKbps}k`,
+        "-maxrate", `${maxrateKbps}k`,
+        ...RATE_CONTROL_TAIL_ARGS,
+    ];
+}
+
+/**
+ * HDR→SDR tone-map + re-encode. Uses libplacebo over a Vulkan device, NOT
+ * tonemap_cuda/scale_cuda — an earlier tonemap_cuda-based attempt here was
+ * never validated and turned out to be the wrong approach entirely. This
+ * matches cmds.js's fullEncodeHDRSurround/Stereo, which Jordan has
+ * confirmed working against real HDR content on his hardware.
+ */
+function buildHdrReencodeArgs(targetBitrateKbps: number): string[] {
+    const maxrateKbps = targetBitrateKbps + 1000;
+    const filter =
+        "hwupload=derive_device=vulkan,libplacebo=tonemapping=hable:peak_detect=true:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=yuv420p10le:w=min(iw\\,1920):h=-2,hwdownload,format=yuv420p10le";
 
     return [
         "-map", "0:v:0",
         "-vf", filter,
-        ...VIDEO_ENCODE_BASE_ARGS,
+        "-c:v", "av1_nvenc", "-level", "4",
+        "-pix_fmt", "yuv420p10le",
+        "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "22",
         "-b:v", `${targetBitrateKbps}k`,
         "-maxrate", `${maxrateKbps}k`,
-        "-rc-lookahead", "120", "-spatial-aq", "1", "-temporal-aq", "1", "-multipass", "fullres",
+        ...RATE_CONTROL_TAIL_ARGS,
+        ...HDR_COLOR_TAG_ARGS,
     ];
 }
 
@@ -88,41 +128,49 @@ function planVideo(probe: VideoProbe, targetBitrateKbps: number): PipelineStep {
             kind: "video",
             description: "No-op: already AV1/SDR/within bitrate — stream copy",
             args: () => ["-map", "0:v:0", "-c:v", "copy"],
+            globalArgs: () => COPY_GLOBAL_ARGS,
         }))
         .with({ av1: true, sdr: true, overBudget: true }, (): PipelineStep => ({
             kind: "video",
             description: "Re-encode AV1→AV1: same codec, cap bitrate to target",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, false),
+            args: () => buildSdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => SDR_REENCODE_GLOBAL_ARGS,
         }))
         .with({ av1: true, sdr: false, overBudget: false }, (): PipelineStep => ({
             kind: "video",
-            description: "Tone-map HDR→SDR, re-encode AV1 (bitrate already within cap)",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
+            description: "Tone-map HDR→SDR (libplacebo/Vulkan), re-encode AV1",
+            args: () => buildHdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => HDR_REENCODE_GLOBAL_ARGS,
         }))
         .with({ av1: true, sdr: false, overBudget: true }, (): PipelineStep => ({
             kind: "video",
-            description: "Tone-map HDR→SDR, re-encode AV1, cap bitrate to target",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
+            description: "Tone-map HDR→SDR (libplacebo/Vulkan), re-encode AV1, cap bitrate to target",
+            args: () => buildHdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => HDR_REENCODE_GLOBAL_ARGS,
         }))
         .with({ av1: false, sdr: true, overBudget: false }, (): PipelineStep => ({
             kind: "video",
             description: "Transcode to AV1 (SDR source, bitrate already within cap)",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, false),
+            args: () => buildSdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => SDR_REENCODE_GLOBAL_ARGS,
         }))
         .with({ av1: false, sdr: true, overBudget: true }, (): PipelineStep => ({
             kind: "video",
             description: "Transcode to AV1, cap bitrate to target",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, false),
+            args: () => buildSdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => SDR_REENCODE_GLOBAL_ARGS,
         }))
         .with({ av1: false, sdr: false, overBudget: false }, (): PipelineStep => ({
             kind: "video",
-            description: "Transcode to AV1, tone-map HDR→SDR (bitrate already within cap)",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
+            description: "Transcode to AV1, tone-map HDR→SDR (libplacebo/Vulkan)",
+            args: () => buildHdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => HDR_REENCODE_GLOBAL_ARGS,
         }))
         .with({ av1: false, sdr: false, overBudget: true }, (): PipelineStep => ({
             kind: "video",
-            description: "Transcode to AV1, tone-map HDR→SDR, cap bitrate to target",
-            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
+            description: "Transcode to AV1, tone-map HDR→SDR (libplacebo/Vulkan), cap bitrate to target",
+            args: () => buildHdrReencodeArgs(targetBitrateKbps),
+            globalArgs: () => HDR_REENCODE_GLOBAL_ARGS,
         }))
         .exhaustive();
 }
@@ -261,10 +309,26 @@ function planContainer(probe: ContainerProbe): PipelineStep {
 // ===============================================
 
 /**
+ * Marks the very first output audio track as the player's default and every
+ * other track `none` — matches cmds.js's `-disposition:a:0 default
+ * -disposition:a:1 none` pattern, extended to however many tracks this
+ * file ends up with (up to 4, with dual-language + stereo/5.1 pairs).
+ */
+function buildDispositionArgs(totalAudioTracks: number): string[] {
+    if (totalAudioTracks === 0) return [];
+    const args: string[] = ["-disposition:a:0", "default"];
+    for (let i = 1; i < totalAudioTracks; i++) {
+        args.push(`-disposition:a:${i}`, "none");
+    }
+    return args;
+}
+
+/**
  * Produces one PipelineStep per category. Assigns each present language's
  * output audio base index (0, 2, 4...) in en-then-ja order, matching the
  * order their -map calls end up in once flattened — this is what makes
- * ffmpeg's own a:0/a:1/a:2/a:3 numbering line up correctly.
+ * ffmpeg's own a:0/a:1/a:2/a:3 numbering line up correctly. A trailing
+ * disposition step marks the first resulting audio track as default.
  *
  * TODO: if neither en nor ja audio is present, the output currently ends
  * up with zero audio tracks. Decide a fallback (e.g. keep whatever
@@ -284,12 +348,32 @@ export function buildPipeline(probe: FullProbe, targetBitrateKbps: number): Pipe
 
     const containerStep = planContainer(probe.container);
 
-    return [videoStep, enStep, jaStep, containerStep];
+    const totalAudioTracks = nextAudioOutputIndex;
+    const dispositionStep: PipelineStep = {
+        kind: "container",
+        description:
+            totalAudioTracks > 0
+                ? `Mark a:0 as the default audio track, ${totalAudioTracks - 1} other(s) as none`
+                : "No audio tracks present — no disposition flags to set",
+        args: () => buildDispositionArgs(totalAudioTracks),
+    };
+
+    return [videoStep, enStep, jaStep, containerStep, dispositionStep];
 }
 
 /** Concatenates every step's args in order — this is the full instruction set for one ffmpeg invocation. */
 export function flattenPipelineArgs(steps: PipelineStep[]): string[] {
     return steps.flatMap((step) => step.args());
+}
+
+/**
+ * Pulls out the video step's pre-`-i` hwaccel/device flags (only the video
+ * step ever sets globalArgs). These have to be assembled separately from
+ * flattenPipelineArgs's output because they belong *before* the input file
+ * on the command line, not after it with everything else.
+ */
+export function flattenGlobalArgs(steps: PipelineStep[]): string[] {
+    return steps.flatMap((step) => step.globalArgs?.() ?? []);
 }
 
 // ===============================================
