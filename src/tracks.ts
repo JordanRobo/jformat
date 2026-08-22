@@ -1,41 +1,41 @@
-import type { WebhookPayload, ProbedFile, TrackSelection } from "./types";
+import type { ProbedFile, ProbedStream } from "./types";
 
 /**
- * Sonarr: seriesType === "Anime".
- * Radarr: originalLanguage in ["ja", "jpn"] AND "Animation" in genres.
- *
- * TODO: implement — this is the first-pass rule from the webhook script;
- * refining edge cases (mixed-language dubs, co-productions) is fair game.
+ * Codec names ffprobe reports for text-based subtitle formats that ffmpeg
+ * can losslessly convert to SRT via `-c:s srt`. PGS (`hdmv_pgs_subtitle`)
+ * and other image-based subtitle formats are NOT included here — there's
+ * no text to extract, only a subtitle picture per frame — so they're
+ * skipped entirely per the track-selection rule.
  */
-export function isAnime(payload: WebhookPayload): boolean {
-    throw new Error("not implemented");
+const TEXT_SUBTITLE_CODECS = new Set(["subrip", "srt", "ass", "ssa"]);
+
+export interface SubtitleExtraction {
+	streamIndex: number;
 }
 
 /**
- * Resolves the webhook's coarse routing (anime vs not, keep-multi tag)
- * into a TrackSelection. Does NOT resolve to stream indices — that's
- * resolveStreamMapping's job, using the ffprobe-precise data in `probed`.
+ * Picks the English text-based subtitle stream (if any) to extract into a
+ * sidecar .en.srt file. Only ffprobe's authoritative stream data is used
+ * here — never the webhook payload's `subtitles` summary field, for the
+ * same reason audio stream mapping never uses `audio_languages`.
  *
- * Current first-pass rules (from the webhook's original logic):
- *   - anime            → keep Japanese audio + English subs
- *   - not anime         → keep English audio, drop subtitles
- *   - "keep-multi" tag  → keepAllTracks = true, skip stripping entirely
- *
- * TODO: implement, and consider refining: dubs, forced subtitles,
- * multiple English variants (US/UK/AU tagged separately by some releases).
+ * Rule: English only, text-based codecs only (SRT/ASS/SSA — PGS and other
+ * image-based subtitle streams are skipped, they can't convert to text).
+ * If more than one qualifying stream exists, the lowest-index one wins;
+ * ffprobe doesn't give a reliable "forced"/"default" signal to prefer
+ * from, and lowest-index is simple, deterministic, and matches how these
+ * are usually authored (main subtitle track first).
  */
-export function selectTracks(payload: WebhookPayload, probed: ProbedFile): TrackSelection {
-    throw new Error("not implemented");
-}
+export function resolveSubtitleExtraction(probed: ProbedFile): SubtitleExtraction | null {
+	const candidates = probed.streams.filter(
+		(s): s is ProbedStream =>
+			s.codecType === "subtitle" &&
+			s.language === "eng" &&
+			TEXT_SUBTITLE_CODECS.has(s.codecName.toLowerCase()),
+	);
 
-/**
- * Converts a TrackSelection (language-level intent) into concrete ffprobe
- * stream indices to pass to ffmpeg's -map. This is the piece that MUST use
- * `probed` (ffprobe output), not payload.audioLanguages/subtitles, since
- * those are human-readable summaries and not reliably index-mappable.
- *
- * TODO: implement.
- */
-export function resolveStreamMapping(selection: TrackSelection, probed: ProbedFile): number[] {
-    throw new Error("not implemented");
+	if (candidates.length === 0) return null;
+
+	const chosen = candidates.reduce((a, b) => (a.index < b.index ? a : b));
+	return { streamIndex: chosen.index };
 }

@@ -49,12 +49,3 @@ export interface ProbedFile {
     streams: ProbedStream[];
     colorTransfer?: string; // used for SDR/HDR detection
 }
-
-// ── Track selection ──
-
-export interface TrackSelection {
-    keepAudioLanguages: string[];
-    keepSubtitles: boolean;
-    keepSubtitleLanguages: string[];
-    keepAllTracks: boolean; // set when "keep-multi" tag present — skips stripping entirely
-}

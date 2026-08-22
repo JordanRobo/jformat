@@ -6,7 +6,7 @@ export interface FfmpegResult {
 }
 
 // Turns Bun's ShellOutput into the {success, stderr} shape pipeline.ts expects.
-function toResult(output: $.ShellOutput): FfmpegResult {
+export function toResult(output: $.ShellOutput): FfmpegResult {
     return { success: output.exitCode === 0, stderr: output.stderr.toString() };
 }
 
@@ -49,6 +49,36 @@ export async function runEncode(
       -metadata comment=${comment} \
       -f webm \
       ${output}
+  `.quiet().nothrow();
+
+    return toResult(result);
+}
+
+/**
+ * Extracts one subtitle stream into a standalone .srt file. This is always
+ * a second, separate ffmpeg invocation run after the main encode
+ * succeeds — subtitle streams are never included in the .webm's own -map
+ * list (see spec.ts's planContainer), so this reads from the ORIGINAL
+ * input file, not the encoded output.
+ *
+ * `-c:s srt` transcodes any text-based subtitle codec (SubRip/ASS/SSA) to
+ * SRT. resolveSubtitleExtraction (tracks.ts) is responsible for only ever
+ * pointing this at a text-based stream — ffmpeg can't convert PGS/
+ * image-based subtitles this way.
+ */
+export async function runSubtitleExtraction(
+    input: string,
+    streamIndex: number,
+    outputSrtPath: string,
+): Promise<FfmpegResult> {
+    const mapArg = `0:${streamIndex}`;
+
+    const result = await $`
+    ffmpeg -v error -y \
+      -i ${input} \
+      -map ${mapArg} \
+      -c:s srt \
+      ${outputSrtPath}
   `.quiet().nothrow();
 
     return toResult(result);

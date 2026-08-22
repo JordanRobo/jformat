@@ -3,7 +3,8 @@ import { basename } from "node:path";
 import type { WebhookPayload } from "./types";
 import { probeFile } from "./probe";
 import { buildFullProbe, buildPipeline, flattenPipelineArgs, computeTargetBitrateKbps } from "./spec";
-import { runEncode } from "./encode";
+import { resolveSubtitleExtraction } from "./tracks";
+import { runEncode, runSubtitleExtraction } from "./encode";
 import { logger } from "./logger";
 
 /**
@@ -12,9 +13,9 @@ import { logger } from "./logger";
  *   →  backups/media/movies/Foo (2020)/Foo (2020).webm
  */
 export function computeOutputPath(inputPath: string): string {
-    const lastDot = inputPath.lastIndexOf(".");
-    const base = lastDot === -1 ? inputPath : inputPath.slice(0, lastDot);
-    return `${base}.webm`;
+	const lastDot = inputPath.lastIndexOf(".");
+	const base = lastDot === -1 ? inputPath : inputPath.slice(0, lastDot);
+	return `${base}.webm`;
 }
 
 /**
@@ -27,9 +28,21 @@ export function computeOutputPath(inputPath: string): string {
  * to keep the season/episode part rather than just the basename.
  */
 export function deriveTitleFromPath(inputPath: string): string {
-    const name = basename(inputPath);
-    const lastDot = name.lastIndexOf(".");
-    return lastDot === -1 ? name : name.slice(0, lastDot);
+	const name = basename(inputPath);
+	const lastDot = name.lastIndexOf(".");
+	return lastDot === -1 ? name : name.slice(0, lastDot);
+}
+
+/**
+ * Same directory/basename as the final .webm output, with a `.en.srt`
+ * extension — e.g. Foo (2020).webm → Foo (2020).en.srt. This is the
+ * naming convention Jellyfin's external-subtitle auto-pickup expects
+ * (matching basename + language code, next to the video file).
+ */
+export function computeSidecarSubtitlePath(finalPath: string): string {
+	const lastDot = finalPath.lastIndexOf(".");
+	const base = lastDot === -1 ? finalPath : finalPath.slice(0, lastDot);
+	return `${base}.en.srt`;
 }
 
 /**
@@ -44,9 +57,9 @@ export function deriveTitleFromPath(inputPath: string): string {
  * that scan or unmonitoring the item after import.
  */
 export async function replaceSourceWithOutput(sourcePath: string, outputPath: string): Promise<void> {
-    if (sourcePath === outputPath) return;
-    await unlink(sourcePath);
-    logger.info("removed raw source after successful encode", { sourcePath, outputPath });
+	if (sourcePath === outputPath) return;
+	await unlink(sourcePath);
+	logger.info("removed raw source after successful encode", { sourcePath, outputPath });
 }
 
 /**
@@ -71,35 +84,54 @@ export async function replaceSourceWithOutput(sourcePath: string, outputPath: st
  * can tell a failed encode apart from a successful one.
  */
 export async function processFile(payload: WebhookPayload): Promise<void> {
-    const probed = await probeFile(payload.path);
-    const fullProbe = buildFullProbe(probed);
+	const probed = await probeFile(payload.path);
+	const fullProbe = buildFullProbe(probed);
 
-    const videoStream = probed.streams.find((s) => s.codecType === "video");
-    const targetBitrateKbps = computeTargetBitrateKbps(probed.bitrateKbps, videoStream?.codecName ?? "");
+	const videoStream = probed.streams.find((s) => s.codecType === "video");
+	const targetBitrateKbps = computeTargetBitrateKbps(probed.bitrateKbps, videoStream?.codecName ?? "");
 
-    const plan = buildPipeline(fullProbe, targetBitrateKbps);
-    const planArgs = flattenPipelineArgs(plan);
+	const plan = buildPipeline(fullProbe, targetBitrateKbps);
+	const planArgs = flattenPipelineArgs(plan);
 
-    const finalPath = computeOutputPath(payload.path);
-    const tempPath = `${finalPath}.tmp`;
-    const title = deriveTitleFromPath(payload.path);
+	const finalPath = computeOutputPath(payload.path);
+	const tempPath = `${finalPath}.tmp`;
+	const title = deriveTitleFromPath(payload.path);
 
-    const result = await runEncode(payload.path, tempPath, planArgs, title);
+	const result = await runEncode(payload.path, tempPath, planArgs, title);
 
-    if (!result.success) {
-        logger.error("ffmpeg failed, leaving source untouched", { path: payload.path, stderr: result.stderr });
-        await unlink(tempPath).catch(() => { });
-        // Throw (rather than just log-and-return) so callers — specifically
-        // worker.ts's try/catch — can tell a failed encode apart from a
-        // successful one and mark the queue item accordingly.
-        throw new Error(`ffmpeg failed for ${payload.path}: ${result.stderr.slice(0, 500)}`);
-    }
+	if (!result.success) {
+		logger.error("ffmpeg failed, leaving source untouched", { path: payload.path, stderr: result.stderr });
+		await unlink(tempPath).catch(() => { });
+		throw new Error(`ffmpeg failed for ${payload.path}: ${result.stderr.slice(0, 500)}`);
+	}
 
-    await rename(tempPath, finalPath);
-    await replaceSourceWithOutput(payload.path, finalPath);
-    logger.info("encode complete", {
-        path: payload.path,
-        finalPath,
-        steps: plan.map((s) => s.description),
-    });
+	await rename(tempPath, finalPath);
+
+	// Subtitle extraction is a second, independent ffmpeg call reading the
+	// ORIGINAL source (subtitles are never -map'd into the .webm — see
+	// spec.ts's planContainer). It MUST run before replaceSourceWithOutput
+	// deletes payload.path below. A failure here is logged and swallowed,
+	// not thrown: the main encode already succeeded and is safely in
+	// place, and a missing sidecar is a far smaller loss than treating the
+	// whole item as failed over it.
+	const subtitleSelection = resolveSubtitleExtraction(probed);
+	if (subtitleSelection) {
+		const srtPath = computeSidecarSubtitlePath(finalPath);
+		const subResult = await runSubtitleExtraction(payload.path, subtitleSelection.streamIndex, srtPath);
+		if (subResult.success) {
+			logger.info("subtitle sidecar extracted", { path: payload.path, srtPath });
+		} else {
+			logger.warn("subtitle extraction failed, continuing without sidecar", {
+				path: payload.path,
+				stderr: subResult.stderr,
+			});
+		}
+	}
+
+	await replaceSourceWithOutput(payload.path, finalPath);
+	logger.info("encode complete", {
+		path: payload.path,
+		finalPath,
+		steps: plan.map((s) => s.description),
+	});
 }
