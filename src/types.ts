@@ -50,27 +50,6 @@ export interface ProbedFile {
     colorTransfer?: string; // used for SDR/HDR detection
 }
 
-// ── Spec compliance ──
-
-export type ComplianceCheck =
-    | "videoCodec"
-    | "audioCodec"
-    | "container"
-    | "dynamicRange"
-    | "audioChannels"
-    | "bitrate";
-
-export type AudioChannelGap = "none" | "missingStereo" | "missing51" | "missingBoth";
-
-export interface ComplianceResult {
-    compliant: boolean;
-    failedChecks: ComplianceCheck[];
-    targetBitrateKbps: number;
-    audioChannelGap: AudioChannelGap;
-}
-
-export type ProcessingTier = "none" | "remux" | "audioReencode" | "fullReencode";
-
 // ── Track selection ──
 
 export interface TrackSelection {

@@ -1,12 +1,9 @@
 import { rename, unlink } from "node:fs/promises";
 import { basename } from "node:path";
-import type { FfmpegResult } from "./encode";
 import type { WebhookPayload } from "./types";
 import { probeFile } from "./probe";
-import { checkCompliance } from "./spec";
-import { determineTier } from "./tiers";
-import { selectTracks } from "./tracks";
-import { runRemuxTier, runAudioReencodeTier, runFullReencodeTier } from "./encode";
+import { buildFullProbe, buildPipeline, flattenPipelineArgs, computeTargetBitrateKbps } from "./spec";
+import { runEncode } from "./encode";
 import { logger } from "./logger";
 
 /**
@@ -53,55 +50,56 @@ export async function replaceSourceWithOutput(sourcePath: string, outputPath: st
 }
 
 /**
- * End-to-end handling of a single imported file. Always encodes to a
- * `<final>.tmp` path first (ffmpeg can't safely read and write the same
- * file, and it keeps a half-written file from ever being picked up by
- * rsync), then atomically renames into place, then removes the raw source.
+ * End-to-end handling of a single imported file. Probes the file, builds a
+ * per-category plan (video/audio-en/audio-ja/container — see spec.ts) that
+ * handles whatever specific combination of non-compliance this file has,
+ * flattens it into one ffmpeg invocation, encodes to a `<final>.tmp` path
+ * first (ffmpeg can't safely read and write the same file, and it keeps a
+ * half-written file from ever being picked up by rsync), then atomically
+ * renames into place and removes the raw source.
  *
- * On ffmpeg failure: temp file is cleaned up, raw source is left untouched
- * so nothing is lost and Sonarr/Radarr's import record stays valid.
+ * Unlike the old fixed-tier system, there's currently no "fully compliant,
+ * skip encoding entirely" fast path — track selection (dropping audio
+ * languages we don't want) generally still requires a remux even when
+ * codecs already match, so plan steps end up all-copy rather than the file
+ * being skipped outright. A no-op-detection + hardlink shortcut would be a
+ * reasonable future optimization if re-encoding already-compliant files
+ * turns out to be a meaningful chunk of load.
+ *
+ * On ffmpeg failure: processFile throws (after cleaning up the temp file,
+ * leaving the raw source untouched) so callers — specifically worker.ts —
+ * can tell a failed encode apart from a successful one.
  */
 export async function processFile(payload: WebhookPayload): Promise<void> {
     const probed = await probeFile(payload.path);
-    const compliance = checkCompliance(probed);
-    const tier = determineTier(compliance);
+    const fullProbe = buildFullProbe(probed);
 
-    if (tier === "none") {
-        logger.info("already compliant, skipping", { path: payload.path });
-        return;
-    }
+    const videoStream = probed.streams.find((s) => s.codecType === "video");
+    const targetBitrateKbps = computeTargetBitrateKbps(probed.bitrateKbps, videoStream?.codecName ?? "");
 
-    const selection = selectTracks(payload, probed);
+    const plan = buildPipeline(fullProbe, targetBitrateKbps);
+    const planArgs = flattenPipelineArgs(plan);
+
     const finalPath = computeOutputPath(payload.path);
     const tempPath = `${finalPath}.tmp`;
+    const title = deriveTitleFromPath(payload.path);
 
-    let result: FfmpegResult;
-    switch (tier) {
-        case "remux":
-            result = await runRemuxTier(payload.path, tempPath, selection, probed);
-            break;
-        case "audioReencode":
-            result = await runAudioReencodeTier(payload.path, tempPath, selection, compliance.audioChannelGap, probed);
-            break;
-        case "fullReencode":
-            result = await runFullReencodeTier(
-                payload.path,
-                tempPath,
-                selection,
-                compliance.targetBitrateKbps,
-                probed,
-                deriveTitleFromPath(payload.path),
-            );
-            break;
-    }
+    const result = await runEncode(payload.path, tempPath, planArgs, title);
 
     if (!result.success) {
         logger.error("ffmpeg failed, leaving source untouched", { path: payload.path, stderr: result.stderr });
         await unlink(tempPath).catch(() => { });
-        return;
+        // Throw (rather than just log-and-return) so callers — specifically
+        // worker.ts's try/catch — can tell a failed encode apart from a
+        // successful one and mark the queue item accordingly.
+        throw new Error(`ffmpeg failed for ${payload.path}: ${result.stderr.slice(0, 500)}`);
     }
 
     await rename(tempPath, finalPath);
     await replaceSourceWithOutput(payload.path, finalPath);
-    logger.info("encode complete", { path: payload.path, finalPath, tier });
+    logger.info("encode complete", {
+        path: payload.path,
+        finalPath,
+        steps: plan.map((s) => s.description),
+    });
 }

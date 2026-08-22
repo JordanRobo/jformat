@@ -1,5 +1,6 @@
-import type { ProbedFile, ProbedStream, ComplianceResult, AudioChannelGap } from "./types";
-import { match, Pattern } from "ts-pattern";
+import type { ProbedFile, ProbedStream } from "./types";
+import { TARGET_SPEC, CODEC_EFFICIENCY_FACTORS } from "./config";
+import { match } from "ts-pattern";
 
 // ===============================================
 // TYPES
@@ -15,14 +16,17 @@ type AudioLayout = "stereo" | "5.1" | "other";
 
 type LanguageAudioProbe =
     | { present: false }
-    | { present: true; opus: boolean; layout: AudioLayout };
+    // streamIndex is the raw ffprobe stream index (not the output a:N
+    // index) — required for -map, since language alone doesn't tell
+    // ffmpeg which input stream to pull from when there are several.
+    | { present: true; opus: boolean; layout: AudioLayout; streamIndex: number };
 
 type ContainerProbe = {
     isWebm: boolean;
     hasIncompatibleStreams: boolean;
 };
 
-type FullProbe = {
+export type FullProbe = {
     video: VideoProbe;
     audio: {
         en: LanguageAudioProbe;
@@ -33,58 +37,92 @@ type FullProbe = {
 
 // A single actionable step in the pipeline.
 // `kind` lets you group/order steps later (e.g. all video steps before audio steps).
-// `args` is where you'll build the actual ffmpeg arguments once the functions exist.
-type PipelineStep = {
+export type PipelineStep = {
     kind: "video" | "audio-en" | "audio-ja" | "container";
     description: string;
-    args: () => string[]; // TODO: implement per-step
+    args: () => string[];
 };
 
 // ===============================================
 // VIDEO PLANNER
 // ===============================================
 
-function planVideo(probe: VideoProbe): PipelineStep {
+const VIDEO_ENCODE_BASE_ARGS = [
+    "-c:v", "av1_nvenc", "-level", "4", "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "22",
+];
+
+/**
+ * Builds the -map/-vf/-c:v args for an actual AV1 re-encode.
+ *
+ * SDR path (toneMap: false): scale_cuda with `format` omitted, so it
+ * passes through the source's native CUDA pixel format (nv12/p010le)
+ * rather than forcing one — this is the fix from the earlier jformat
+ * debugging session that avoids ffmpeg inserting `auto_scale` and
+ * breaking the CPU<->CUDA surface bridging.
+ *
+ * HDR path (toneMap: true): tonemap_cuda is a STARTING POINT, not yet
+ * validated against real HDR content. Confirm the tonemap curve/desat
+ * values with iterative ffmpeg CLI testing against a real HDR source
+ * before trusting this — same process used to nail down the SDR path
+ * and the `-level 4` fix.
+ */
+function buildVideoReencodeArgs(targetBitrateKbps: number, toneMap: boolean): string[] {
+    const maxrateKbps = targetBitrateKbps + 1000;
+    const filter = toneMap
+        ? "scale_cuda=w=min(iw\\,1920):h=-2:force_original_aspect_ratio=decrease,tonemap_cuda=tonemap=hable:desat=0"
+        : "scale_cuda=w=min(iw\\,1920):h=-2:force_original_aspect_ratio=decrease";
+
+    return [
+        "-map", "0:v:0",
+        "-vf", filter,
+        ...VIDEO_ENCODE_BASE_ARGS,
+        "-b:v", `${targetBitrateKbps}k`,
+        "-maxrate", `${maxrateKbps}k`,
+        "-rc-lookahead", "120", "-spatial-aq", "1", "-temporal-aq", "1", "-multipass", "fullres",
+    ];
+}
+
+function planVideo(probe: VideoProbe, targetBitrateKbps: number): PipelineStep {
     return match(probe)
         .with({ av1: true, sdr: true, overBudget: false }, (): PipelineStep => ({
             kind: "video",
-            description: "No-op: already AV1/SDR/within bitrate — copy or skip",
-            args: () => { throw new Error("TODO: implement copyVideo()"); },
+            description: "No-op: already AV1/SDR/within bitrate — stream copy",
+            args: () => ["-map", "0:v:0", "-c:v", "copy"],
         }))
         .with({ av1: true, sdr: true, overBudget: true }, (): PipelineStep => ({
             kind: "video",
-            description: "Re-encode AV1→AV1: same codec, cap bitrate to 2500k",
-            args: () => { throw new Error("TODO: implement reencodeAv1CapBitrate()"); },
+            description: "Re-encode AV1→AV1: same codec, cap bitrate to target",
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, false),
         }))
         .with({ av1: true, sdr: false, overBudget: false }, (): PipelineStep => ({
             kind: "video",
             description: "Tone-map HDR→SDR, re-encode AV1 (bitrate already within cap)",
-            args: () => { throw new Error("TODO: implement toneMapReencodeAv1()"); },
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
         }))
         .with({ av1: true, sdr: false, overBudget: true }, (): PipelineStep => ({
             kind: "video",
-            description: "Tone-map HDR→SDR, re-encode AV1, cap bitrate to 2500k",
-            args: () => { throw new Error("TODO: implement toneMapReencodeAv1CapBitrate()"); },
+            description: "Tone-map HDR→SDR, re-encode AV1, cap bitrate to target",
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
         }))
         .with({ av1: false, sdr: true, overBudget: false }, (): PipelineStep => ({
             kind: "video",
             description: "Transcode to AV1 (SDR source, bitrate already within cap)",
-            args: () => { throw new Error("TODO: implement transcodeToAv1()"); },
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, false),
         }))
         .with({ av1: false, sdr: true, overBudget: true }, (): PipelineStep => ({
             kind: "video",
-            description: "Transcode to AV1, cap bitrate to 2500k",
-            args: () => { throw new Error("TODO: implement transcodeToAv1CapBitrate()"); },
+            description: "Transcode to AV1, cap bitrate to target",
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, false),
         }))
         .with({ av1: false, sdr: false, overBudget: false }, (): PipelineStep => ({
             kind: "video",
             description: "Transcode to AV1, tone-map HDR→SDR (bitrate already within cap)",
-            args: () => { throw new Error("TODO: implement transcodeToAv1ToneMap()"); },
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
         }))
         .with({ av1: false, sdr: false, overBudget: true }, (): PipelineStep => ({
             kind: "video",
-            description: "Transcode to AV1, tone-map HDR→SDR, cap bitrate to 2500k",
-            args: () => { throw new Error("TODO: implement transcodeToAv1ToneMapCapBitrate()"); },
+            description: "Transcode to AV1, tone-map HDR→SDR, cap bitrate to target",
+            args: () => buildVideoReencodeArgs(targetBitrateKbps, true),
         }))
         .exhaustive();
 }
@@ -93,47 +131,90 @@ function planVideo(probe: VideoProbe): PipelineStep {
 // AUDIO PLANNER (per language)
 // ===============================================
 
-function planLanguageAudio(
-    probe: LanguageAudioProbe,
-    lang: "en" | "ja"
-): PipelineStep {
+/**
+ * Always produces BOTH a stereo and a 5.1 Opus output track for a present
+ * language, mapping the same source stream twice. Whichever target layout
+ * already matches the source (opus + exact channel layout) gets a literal
+ * `-c:a copy`; the other gets a fresh Opus encode with the right -ac to
+ * downmix/upmix it. If neither matches (wrong codec and/or non-standard
+ * layout), both targets are re-encoded from the same source stream.
+ */
+function buildAudioTrackArgs(
+    sourceStreamIndex: number,
+    outputBaseIndex: number,
+    langTag: "eng" | "jpn",
+    sourceOpus: boolean,
+    sourceLayout: AudioLayout,
+): string[] {
+    const surroundIndex = outputBaseIndex + 1;
+    const canCopyStereo = sourceOpus && sourceLayout === "stereo";
+    const canCopySurround = sourceOpus && sourceLayout === "5.1";
+
+    return [
+        "-map", `0:${sourceStreamIndex}`,
+        `-c:a:${outputBaseIndex}`, canCopyStereo ? "copy" : "libopus",
+        ...(canCopyStereo ? [] : [`-b:a:${outputBaseIndex}`, "160k", `-ac:a:${outputBaseIndex}`, "2"]),
+        `-metadata:s:a:${outputBaseIndex}`, "title=Stereo",
+        `-metadata:s:a:${outputBaseIndex}`, `language=${langTag}`,
+
+        "-map", `0:${sourceStreamIndex}`,
+        `-c:a:${surroundIndex}`, canCopySurround ? "copy" : "libopus",
+        ...(canCopySurround ? [] : [`-b:a:${surroundIndex}`, "256k", `-ac:a:${surroundIndex}`, "6"]),
+        `-metadata:s:a:${surroundIndex}`, "title=5.1 Surround",
+        `-metadata:s:a:${surroundIndex}`, `language=${langTag}`,
+    ];
+}
+
+/**
+ * `outputBaseIndex` is the a:N index this language's STEREO track lands on
+ * in the final output (its 5.1 track always follows immediately after, at
+ * outputBaseIndex + 1). Caller (buildPipeline) is responsible for handing
+ * out non-overlapping base indices across en/ja in the same order their
+ * -map calls will appear in the assembled command.
+ *
+ * "present: false" → empty args (no fallback): per the current
+ * track-selection rule, a missing language is simply not included in the
+ * output, it doesn't get substituted with anything else.
+ */
+function planLanguageAudio(probe: LanguageAudioProbe, lang: "en" | "ja", outputBaseIndex: number): PipelineStep {
     const kind = lang === "en" ? "audio-en" : "audio-ja";
+    const langTag: "eng" | "jpn" = lang === "en" ? "eng" : "jpn";
 
     return match(probe)
         .with({ present: false }, (): PipelineStep => ({
             kind,
-            description: `${lang}: no track present — skip or flag for fallback`,
-            args: () => { throw new Error("TODO: implement handleMissingLanguage()"); },
+            description: `${lang}: no track present — skip (no fallback)`,
+            args: () => [],
         }))
-        .with({ present: true, opus: true, layout: "stereo" }, (): PipelineStep => ({
+        .with({ present: true, opus: true, layout: "stereo" }, (m): PipelineStep => ({
             kind,
-            description: `${lang}: already Opus stereo — copy`,
-            args: () => { throw new Error("TODO: implement copyAudioTrack()"); },
+            description: `${lang}: source is Opus stereo — copy stereo, encode a 5.1 upmix`,
+            args: () => buildAudioTrackArgs(m.streamIndex, outputBaseIndex, langTag, m.opus, m.layout),
         }))
-        .with({ present: true, opus: true, layout: "5.1" }, (): PipelineStep => ({
+        .with({ present: true, opus: true, layout: "5.1" }, (m): PipelineStep => ({
             kind,
-            description: `${lang}: already Opus 5.1 — copy (optionally also downmix a stereo copy)`,
-            args: () => { throw new Error("TODO: implement copyAudioTrackWithOptionalDownmix()"); },
+            description: `${lang}: source is Opus 5.1 — copy 5.1, encode a stereo downmix`,
+            args: () => buildAudioTrackArgs(m.streamIndex, outputBaseIndex, langTag, m.opus, m.layout),
         }))
-        .with({ present: true, opus: true, layout: "other" }, (): PipelineStep => ({
+        .with({ present: true, opus: true, layout: "other" }, (m): PipelineStep => ({
             kind,
-            description: `${lang}: already Opus but non-standard layout — remap/downmix before finalizing`,
-            args: () => { throw new Error("TODO: implement remapNonStandardOpusLayout()"); },
+            description: `${lang}: source is Opus but non-standard layout — encode both stereo and 5.1`,
+            args: () => buildAudioTrackArgs(m.streamIndex, outputBaseIndex, langTag, m.opus, m.layout),
         }))
-        .with({ present: true, opus: false, layout: "stereo" }, (): PipelineStep => ({
+        .with({ present: true, opus: false, layout: "stereo" }, (m): PipelineStep => ({
             kind,
-            description: `${lang}: re-encode to Opus stereo`,
-            args: () => { throw new Error("TODO: implement encodeOpusStereo()"); },
+            description: `${lang}: encode to Opus stereo, plus a 5.1 upmix`,
+            args: () => buildAudioTrackArgs(m.streamIndex, outputBaseIndex, langTag, m.opus, m.layout),
         }))
-        .with({ present: true, opus: false, layout: "5.1" }, (): PipelineStep => ({
+        .with({ present: true, opus: false, layout: "5.1" }, (m): PipelineStep => ({
             kind,
-            description: `${lang}: re-encode to Opus 5.1 (optionally also downmix a stereo copy)`,
-            args: () => { throw new Error("TODO: implement encodeOpus51WithOptionalDownmix()"); },
+            description: `${lang}: encode to Opus 5.1, plus a stereo downmix`,
+            args: () => buildAudioTrackArgs(m.streamIndex, outputBaseIndex, langTag, m.opus, m.layout),
         }))
-        .with({ present: true, opus: false, layout: "other" }, (): PipelineStep => ({
+        .with({ present: true, opus: false, layout: "other" }, (m): PipelineStep => ({
             kind,
-            description: `${lang}: non-standard layout — remap/downmix, then re-encode to Opus`,
-            args: () => { throw new Error("TODO: implement remapAndEncodeOpus()"); },
+            description: `${lang}: non-standard layout — encode both stereo and 5.1 from source`,
+            args: () => buildAudioTrackArgs(m.streamIndex, outputBaseIndex, langTag, m.opus, m.layout),
         }))
         .exhaustive();
 }
@@ -142,27 +223,35 @@ function planLanguageAudio(
 // CONTAINER PLANNER
 // ===============================================
 
+/**
+ * No branch needs container-specific ffmpeg args right now: video and
+ * audio steps already build an explicit -map list (video stream + only
+ * the present en/ja audio streams), which excludes subtitles, attachments,
+ * and data streams without any extra flags here. This stays purely for
+ * description/logging until there's a real container-level decision to
+ * make (e.g. explicit disposition flags, chapter handling).
+ */
 function planContainer(probe: ContainerProbe): PipelineStep {
     return match(probe)
         .with({ isWebm: true, hasIncompatibleStreams: false }, (): PipelineStep => ({
             kind: "container",
-            description: "Already webm, no incompatible streams — no remux needed",
-            args: () => { throw new Error("TODO: implement noopContainer()"); },
+            description: "Already webm, no incompatible streams",
+            args: () => [],
         }))
         .with({ isWebm: true, hasIncompatibleStreams: true }, (): PipelineStep => ({
             kind: "container",
-            description: "Already webm, but has incompatible streams — strip them via explicit mapping",
-            args: () => { throw new Error("TODO: implement stripIncompatibleStreams()"); },
+            description: "Already webm; incompatible streams excluded via explicit -map",
+            args: () => [],
         }))
         .with({ isWebm: false, hasIncompatibleStreams: false }, (): PipelineStep => ({
             kind: "container",
-            description: "Not webm, no incompatible streams — straightforward remux/transcode into webm",
-            args: () => { throw new Error("TODO: implement remuxToWebm()"); },
+            description: "Remuxing into webm, no incompatible streams",
+            args: () => [],
         }))
         .with({ isWebm: false, hasIncompatibleStreams: true }, (): PipelineStep => ({
             kind: "container",
-            description: "Not webm, has incompatible streams — remux/transcode into webm with explicit stream mapping to drop them",
-            args: () => { throw new Error("TODO: implement remuxToWebmStripStreams()"); },
+            description: "Remuxing into webm; incompatible streams excluded via explicit -map",
+            args: () => [],
         }))
         .exhaustive();
 }
@@ -171,74 +260,134 @@ function planContainer(probe: ContainerProbe): PipelineStep {
 // PIPELINE ORCHESTRATOR
 // ===============================================
 
-function buildPipeline(probe: FullProbe): PipelineStep[] {
-    const steps: PipelineStep[] = [
-        planVideo(probe.video),
-        planLanguageAudio(probe.audio.en, "en"),
-        planLanguageAudio(probe.audio.ja, "ja"),
-        planContainer(probe.container),
-    ];
+/**
+ * Produces one PipelineStep per category. Assigns each present language's
+ * output audio base index (0, 2, 4...) in en-then-ja order, matching the
+ * order their -map calls end up in once flattened — this is what makes
+ * ffmpeg's own a:0/a:1/a:2/a:3 numbering line up correctly.
+ *
+ * TODO: if neither en nor ja audio is present, the output currently ends
+ * up with zero audio tracks. Decide a fallback (e.g. keep whatever
+ * language IS available) rather than shipping a silent file — flagging
+ * here rather than guessing, since this should be a deliberate call.
+ */
+export function buildPipeline(probe: FullProbe, targetBitrateKbps: number): PipelineStep[] {
+    let nextAudioOutputIndex = 0;
 
-    return steps;
+    const videoStep = planVideo(probe.video, targetBitrateKbps);
+
+    const enStep = planLanguageAudio(probe.audio.en, "en", nextAudioOutputIndex);
+    if (probe.audio.en.present) nextAudioOutputIndex += 2;
+
+    const jaStep = planLanguageAudio(probe.audio.ja, "ja", nextAudioOutputIndex);
+    if (probe.audio.ja.present) nextAudioOutputIndex += 2;
+
+    const containerStep = planContainer(probe.container);
+
+    return [videoStep, enStep, jaStep, containerStep];
+}
+
+/** Concatenates every step's args in order — this is the full instruction set for one ffmpeg invocation. */
+export function flattenPipelineArgs(steps: PipelineStep[]): string[] {
+    return steps.flatMap((step) => step.args());
 }
 
 // ===============================================
-// EXAMPLE USAGE
+// PROBE → FullProbe
 // ===============================================
 
-const exampleProbe: FullProbe = {
-    video: { av1: false, sdr: true, overBudget: true },
-    audio: {
-        en: { present: true, opus: false, layout: "5.1" },
-        ja: { present: true, opus: true, layout: "stereo" },
-    },
-    container: { isWebm: false, hasIncompatibleStreams: true },
-};
+const HDR_COLOR_TRANSFERS = ["smpte2084", "arib-std-b67"];
 
-const plan = buildPipeline(exampleProbe);
+function isHdrTransfer(colorTransfer?: string): boolean {
+    if (!colorTransfer) return false;
+    return HDR_COLOR_TRANSFERS.includes(colorTransfer.toLowerCase());
+}
 
-plan.forEach((step) => {
-    console.log(`[${step.kind}] ${step.description}`);
-});
+function classifyLayout(stream: ProbedStream): AudioLayout {
+    if (stream.channels === 2) return "stereo";
+    if (stream.channels === 6) return "5.1";
+    return "other";
+}
 
-// Later, once args() is implemented per step, you'd do something like:
-// const allArgs = plan.flatMap((step) => step.args());
-// then merge into a single ffmpeg invocation (-i input, ...allArgs, output.webm)
+function probeLanguageAudio(probed: ProbedFile, langCode: "eng" | "jpn"): LanguageAudioProbe {
+    const stream = probed.streams.find((s) => s.codecType === "audio" && s.language === langCode);
+    if (!stream) return { present: false };
+    return {
+        present: true,
+        opus: stream.codecName === "opus",
+        layout: classifyLayout(stream),
+        streamIndex: stream.index,
+    };
+}
+
+function hasIncompatibleStreams(probed: ProbedFile): boolean {
+    // Informational only right now — see planContainer's comment for why
+    // this doesn't currently change any args() output.
+    return probed.streams.some((s) => s.codecType !== "video" && s.codecType !== "audio");
+}
+
+/**
+ * Converts raw ffprobe output into the FullProbe shape the planner above
+ * consumes. Throws if there's no video stream at all — that's not a
+ * recoverable compliance failure, it means probeFile was pointed at
+ * something that isn't a video file.
+ */
+export function buildFullProbe(probed: ProbedFile): FullProbe {
+    const videoStream = probed.streams.find((s) => s.codecType === "video");
+    if (!videoStream) {
+        throw new Error(`no video stream found in ${probed.path}`);
+    }
+
+    return {
+        video: {
+            av1: videoStream.codecName === "av1",
+            sdr: !isHdrTransfer(probed.colorTransfer),
+            overBudget: probed.bitrateKbps > TARGET_SPEC.bitrateCeilingKbps,
+        },
+        audio: {
+            en: probeLanguageAudio(probed, "eng"),
+            ja: probeLanguageAudio(probed, "jpn"),
+        },
+        container: {
+            isWebm: (probed.formatName ?? "").toLowerCase().includes("webm"),
+            hasIncompatibleStreams: hasIncompatibleStreams(probed),
+        },
+    };
+}
 
 /**
  * target_bitrate = min(ceiling, round(source_bitrate * efficiency_factor)),
- * floored at bitrateFloorKbps. Looks up the efficiency factor from
- * CODEC_EFFICIENCY_FACTORS by source codec name (falls back to 1.0 —
- * i.e. ceiling-only — for unrecognized codecs).
- *
- * TODO: implement.
+ * floored at TARGET_SPEC.bitrateFloorKbps. Efficiency factor comes from
+ * CODEC_EFFICIENCY_FACTORS by source codec name, falling back to 1.0
+ * (ceiling-only, no efficiency credit) for unrecognized codecs.
  */
 export function computeTargetBitrateKbps(sourceBitrateKbps: number, sourceCodec: string): number {
-    throw new Error("not implemented");
+    const factor = CODEC_EFFICIENCY_FACTORS[sourceCodec.toLowerCase()] ?? 1.0;
+    const scaled = Math.round(sourceBitrateKbps * factor);
+    const capped = Math.min(scaled, TARGET_SPEC.bitrateCeilingKbps);
+    return Math.max(capped, TARGET_SPEC.bitrateFloorKbps);
 }
 
-/**
- * Inspects audio streams for presence of a stereo track and a 5.1 track.
- * Spec requires BOTH to be present, not either/or.
- *
- * TODO: implement — classify by channels/channelLayout (2ch stereo vs
- * 6ch 5.1), return which combination is missing.
- */
-export function checkAudioChannels(streams: ProbedStream[]): AudioChannelGap {
-    throw new Error("not implemented");
-}
+// ===============================================
+// MANUAL TESTING — only runs via `bun run src/spec.ts` directly, never on
+// import (so pipeline.ts importing this module doesn't spam stdout).
+// ===============================================
 
-/**
- * Runs all six compliance checks (videoCodec, audioCodec, container,
- * dynamicRange, audioChannels, bitrate) against a probed file and returns
- * which ones failed, plus the computed target bitrate and channel gap for
- * downstream tier/encode decisions.
- *
- * Bitrate check: pass if within TARGET_SPEC.bitrateToleranceRatio of
- * computeTargetBitrateKbps(...), not literal equality to the ceiling.
- *
- * TODO: implement.
- */
-export function checkCompliance(probed: ProbedFile): ComplianceResult {
-    throw new Error("not implemented");
+if (import.meta.main) {
+    const exampleProbe: FullProbe = {
+        video: { av1: false, sdr: true, overBudget: true },
+        audio: {
+            en: { present: true, opus: false, layout: "5.1", streamIndex: 1 },
+            ja: { present: true, opus: true, layout: "stereo", streamIndex: 2 },
+        },
+        container: { isWebm: false, hasIncompatibleStreams: true },
+    };
+
+    const targetBitrateKbps = computeTargetBitrateKbps(6000, "h264");
+    const plan = buildPipeline(exampleProbe, targetBitrateKbps);
+
+    plan.forEach((step) => {
+        console.log(`[${step.kind}] ${step.description}`);
+        console.log("   ", step.args().join(" "));
+    });
 }

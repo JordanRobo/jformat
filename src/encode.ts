@@ -1,117 +1,49 @@
 import { $ } from "bun";
-import type { ProbedFile, TrackSelection, AudioChannelGap } from "./types";
-import { resolveStreamMapping } from "./tracks";
 
 export interface FfmpegResult {
     success: boolean;
     stderr: string;
 }
 
-// Only thing shared between the three tiers — turns Bun's ShellOutput into
-// the {success, stderr} shape pipeline.ts expects, nothing more.
+// Turns Bun's ShellOutput into the {success, stderr} shape pipeline.ts expects.
 function toResult(output: $.ShellOutput): FfmpegResult {
     return { success: output.exitCode === 0, stderr: output.stderr.toString() };
 }
 
 /**
- * A NOTE ON $ AND ESCAPING, since it applies to every tier below:
+ * A NOTE ON $ AND ESCAPING:
  * `$` only auto-escapes values passed through `${...}` interpolation —
  * literal text typed directly into the template is parsed by Bun's own
- * shell grammar, the same as it would be in bash. That's fine for bare
- * flag names/values with no special characters (`-preset p7`), but ANY
- * value that could contain spaces, quotes, or backslashes (filenames,
- * metadata titles, ffmpeg filter expressions using their own escaping)
- * must be pulled into a variable and interpolated — never typed straight
- * into the template — or Bun's shell parser will mangle it before ffmpeg
- * ever sees it.
+ * shell grammar, the same as it would be in bash. Passing `planArgs` as a
+ * single interpolated array is what keeps this safe: Bun's shell escapes
+ * each array element as its own argument, so scale_cuda's backslash-escaped
+ * comma, metadata values with spaces, etc. all survive intact without
+ * needing to be pulled into individual variables the way runFullReencodeTier
+ * used to — the array interpolation handles that for every element at once.
  */
 
 /**
- * Container/track-only fix, no re-encode — stream copy into WebM per
- * `selection` (via resolveStreamMapping for concrete -map indices).
- *
- * TODO: implement, following the pattern in runFullReencodeTier below.
+ * Runs one ffmpeg invocation built from a flattened pipeline plan
+ * (spec.ts's `flattenPipelineArgs`). Global flags that apply regardless of
+ * which categories need re-encoding — hwaccel, the input, fps handling,
+ * container/metadata — live here since they're not any single step's
+ * concern; per-stream -map/-c:v/-c:a/-metadata:s:* flags come entirely
+ * from `planArgs`.
  */
-export async function runRemuxTier(
+export async function runEncode(
     input: string,
     output: string,
-    selection: TrackSelection,
-    probed: ProbedFile,
-): Promise<FfmpegResult> {
-    throw new Error("not implemented");
-}
-
-/**
- * Video stream copy, audio re-encode to Opus. Must handle all three
- * channelGap cases distinctly:
- *   missingStereo → add a downmixed stereo track alongside existing 5.1
- *   missing51     → add an upmixed/duplicated 5.1 track alongside existing stereo
- *   missingBoth   → re-encode source audio into both a stereo and 5.1 Opus track
- *
- * TODO: implement, following the pattern in runFullReencodeTier below.
- */
-export async function runAudioReencodeTier(
-    input: string,
-    output: string,
-    selection: TrackSelection,
-    channelGap: AudioChannelGap,
-    probed: ProbedFile,
-): Promise<FfmpegResult> {
-    throw new Error("not implemented");
-}
-
-/**
- * Full GPU re-encode via NVENC: video → AV1, audio → Opus (both stereo and
- * 5.1), container → WebM, scaled to 1080p, targeting `targetBitrateKbps`.
- *
- * `title` is ffmpeg container metadata, not a filename — currently derived
- * in pipeline.ts from the input file's basename (see deriveTitleFromPath).
- */
-export async function runFullReencodeTier(
-    input: string,
-    output: string,
-    selection: TrackSelection,
-    targetBitrateKbps: number,
-    probed: ProbedFile,
+    planArgs: string[],
     title: string,
 ): Promise<FfmpegResult> {
-    const audioIndices = resolveStreamMapping(selection, probed);
-    const [stereoIndex, surroundIndex] = audioIndices;
-    if (stereoIndex === undefined || surroundIndex === undefined) {
-        throw new Error(
-            `runFullReencodeTier expects 2 audio stream indices (stereo, 5.1) from resolveStreamMapping, got ${audioIndices.length}`,
-        );
-    }
-
-    // Pulled into variables (not typed literally into the template below) —
-    // see the escaping note at the top of this file for why each of these
-    // specifically needs it:
-    //   - scaleFilter: contains a backslash-escaped comma for ffmpeg's own
-    //     filtergraph parser, which Bun's shell would otherwise strip
-    //   - surroundTitle/comment: contain spaces
-    //   - title: arbitrary movie/show title, could contain anything
-    const scaleFilter = "scale_cuda=w=min(iw\\,1920):h=-2:force_original_aspect_ratio=decrease";
-    const surroundTitle = "5.1 Surround";
     const comment = "AV1 encode - 1080p Full HD";
-    const maxrateKbps = targetBitrateKbps + 1000;
 
     const result = await $`
     ffmpeg -v error -stats -y \
       -hwaccel cuda -hwaccel_output_format cuda \
       -i ${input} \
       -fps_mode passthrough \
-      -vf ${scaleFilter} \
-      -c:v av1_nvenc -level 4 -preset p7 -tune hq -rc vbr -cq 22 \
-      -b:v ${targetBitrateKbps}k -maxrate ${maxrateKbps}k \
-      -rc-lookahead 120 -spatial-aq 1 -temporal-aq 1 -multipass fullres \
-      -map 0:v:0 \
-      -map 0:${stereoIndex} \
-      -map 0:${surroundIndex} \
-      -c:a:0 libopus -b:a:0 160k -ac:a:0 2 \
-      -metadata:s:a:0 title=Stereo -metadata:s:a:0 language=eng \
-      -c:a:1 libopus -b:a:1 256k -ac:a:1 6 \
-      -metadata:s:a:1 title=${surroundTitle} -metadata:s:a:1 language=eng \
-      -disposition:a:0 default -disposition:a:1 none \
+      ${planArgs} \
       -map_metadata -1 \
       -metadata title=${title} \
       -metadata comment=${comment} \
