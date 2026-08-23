@@ -2,50 +2,43 @@
 
 export type MediaSource = "sonarr" | "radarr";
 
-// Exact JSON body POSTed by sonarr-notify.sh / radarr-notify.sh to
-// POST /import. All fields are raw strings straight out of the shell
-// heredoc — genres/tags are '|'-delimited, audio_languages/subtitles are
-// space/slash-delimited summaries. Radarr omits series_type; Sonarr omits
-// original_language — both are optional here for that reason.
-export interface RawWebhookPayload {
-    app: MediaSource;
-    path: string;
-    series_type?: string; // Sonarr only — "Anime" | "Daily" | "Standard"
-    original_language?: string; // Radarr only, ISO 639-2 (e.g. "jpn")
-    tags: string;
-    genres: string;
-    audio_languages: string;
-    subtitles: string;
+// Minimal shape we read out of Sonarr/Radarr's native Webhook connection
+// body (Settings > Connect > Webhook, not Custom Script). Both apps send
+// much more than this (movie/series metadata, release info, quality,
+// etc.) but nothing downstream of server.ts ever needs anything beyond
+// which event fired and where the resulting file landed — everything
+// else the pipeline needs (codecs, languages, subtitle streams) comes
+// from ffprobe, never from Sonarr/Radarr's own metadata.
+export interface RadarrWebhookBody {
+	eventType: string; // "Download" on import; also "Grab", "Test", "Rename", etc.
+	movieFile?: { path: string };
 }
 
-// Normalized domain form, produced by parseSonarrRadarrEnv from a
-// RawWebhookPayload.
+export interface SonarrWebhookBody {
+	eventType: string; // "Download" on import; also "Grab", "Test", "Rename", etc.
+	episodeFile?: { path: string };
+}
+
 export interface WebhookPayload {
-    path: string;
-    source: MediaSource;
-    seriesType?: "Anime" | "Daily" | "Standard"; // Sonarr only
-    originalLanguage?: string; // Radarr only, ISO 639-2 (e.g. "jpn")
-    genres: string[]; // split from '|'-delimited raw field
-    tags: string[]; // includes "keep-multi" override tag when present
-    audioLanguages: string[]; // SUMMARY ONLY — not stream indices, do not map from this
-    subtitles: string[]; // same caveat as audioLanguages
+	path: string;
+	source: MediaSource;
 }
 
 // ── ffprobe output, normalized ──
 
 export interface ProbedStream {
-    index: number;
-    codecType: "video" | "audio" | "subtitle";
-    codecName: string;
-    language?: string;
-    channels?: number; // audio only
-    channelLayout?: string; // e.g. "stereo", "5.1"
+	index: number;
+	codecType: "video" | "audio" | "subtitle";
+	codecName: string;
+	language?: string;
+	channels?: number; // audio only
+	channelLayout?: string; // e.g. "stereo", "5.1"
 }
 
 export interface ProbedFile {
-    path: string;
-    formatName: string;
-    bitrateKbps: number; // overall stream bitrate
-    streams: ProbedStream[];
-    colorTransfer?: string; // used for SDR/HDR detection
+	path: string;
+	formatName: string;
+	bitrateKbps: number; // overall stream bitrate
+	streams: ProbedStream[];
+	colorTransfer?: string; // used for SDR/HDR detection
 }

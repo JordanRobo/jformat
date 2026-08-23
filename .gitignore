@@ -32,3 +32,12 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # Finder (MacOS) folder config
 .DS_Store
+bin
+tests/test-media
+
+# personal scripts
+jformat.service
+install.sh
+
+# DB
+*.sqlite*
